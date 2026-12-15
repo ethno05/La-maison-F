@@ -1,0 +1,6 @@
+{
+  "name": "F TRAITEUR MAROCAIN",
+  "description": "Maison de haute gastronomie marocaine — Carte en ligne, galerie culinaire et réservation de réceptions royales.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

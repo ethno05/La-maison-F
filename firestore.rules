@@ -1,0 +1,158 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'ethno.style.novels@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidSelectedDishes(dishes) {
+      return dishes is list &&
+        dishes.size() <= 25 &&
+        (dishes.size() == 0 || (dishes[0] is string && dishes[0].size() >= 1 && dishes[0].size() <= 80));
+    }
+
+    function isValidReservationFields(data) {
+      return data.referenceCode is string &&
+        data.referenceCode.size() >= 10 &&
+        data.referenceCode.size() <= 24 &&
+        data.referenceCode.matches('^FTM-[0-9]{4}-[A-Z0-9]{4,8}$') &&
+        isValidId(data.userId) &&
+        data.clientName is string &&
+        data.clientName.size() >= 2 &&
+        data.clientName.size() <= 100 &&
+        data.clientEmail is string &&
+        data.clientEmail.size() >= 5 &&
+        data.clientEmail.size() <= 120 &&
+        data.clientPhone is string &&
+        data.clientPhone.size() >= 6 &&
+        data.clientPhone.size() <= 30 &&
+        data.eventType in ['Mariage Royal', 'Réception Privée', "Gala d'Entreprise", 'Baptême & Henné', 'Dîner Sur-Mesure'] &&
+        data.eventDate is string &&
+        data.eventDate.size() == 10 &&
+        data.eventDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.eventCity is string &&
+        data.eventCity.size() >= 2 &&
+        data.eventCity.size() <= 100 &&
+        data.guestCount is int &&
+        data.guestCount >= 10 &&
+        data.guestCount <= 2000 &&
+        data.formula in ['Menu Royal 4 Services', 'Buffet Prestige', 'Cocktail Dînatoire', 'Sur-Mesure'] &&
+        isValidSelectedDishes(data.selectedDishes) &&
+        (data.estimatedTotal is int || data.estimatedTotal is float) &&
+        data.estimatedTotal >= 0 &&
+        data.estimatedTotal <= 5000000 &&
+        data.notes is string &&
+        data.notes.size() <= 1000 &&
+        data.status in ['En attente', 'Devis envoyé', 'Confirmée', 'Annulée'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        (!('adminReply' in data) || (data.adminReply is string && data.adminReply.size() <= 500));
+    }
+
+    function isValidReservationCreate(data) {
+      return data.keys().hasAll([
+          'referenceCode', 'userId', 'clientName', 'clientEmail', 'clientPhone',
+          'eventType', 'eventDate', 'eventCity', 'guestCount', 'formula',
+          'selectedDishes', 'estimatedTotal', 'notes', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'referenceCode', 'userId', 'clientName', 'clientEmail', 'clientPhone',
+          'eventType', 'eventDate', 'eventCity', 'guestCount', 'formula',
+          'selectedDishes', 'estimatedTotal', 'notes', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidReservationFields(data) &&
+        data.userId == request.auth.uid &&
+        data.status == 'En attente' &&
+        data.createdAt == request.time &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidReservationUpdate(data) {
+      return data.keys().hasAll([
+          'referenceCode', 'userId', 'clientName', 'clientEmail', 'clientPhone',
+          'eventType', 'eventDate', 'eventCity', 'guestCount', 'formula',
+          'selectedDishes', 'estimatedTotal', 'notes', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'referenceCode', 'userId', 'clientName', 'clientEmail', 'clientPhone',
+          'eventType', 'eventDate', 'eventCity', 'guestCount', 'formula',
+          'selectedDishes', 'estimatedTotal', 'notes', 'status', 'adminReply', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidReservationFields(data) &&
+        data.userId == existing().userId &&
+        data.referenceCode == existing().referenceCode &&
+        data.createdAt == existing().createdAt &&
+        data.updatedAt == request.time;
+    }
+
+    match /reservations/{reservationId} {
+      allow get: if isVerifiedUser() && isValidId(reservationId) && (
+        existing().userId == request.auth.uid || isAdmin()
+      );
+
+      allow list: if isVerifiedUser() && (
+        resource.data.userId == request.auth.uid || isAdmin()
+      );
+
+      allow create: if isVerifiedUser() &&
+        isValidId(reservationId) &&
+        isValidReservationCreate(incoming());
+
+      allow update: if isVerifiedUser() &&
+        isValidId(reservationId) &&
+        isValidReservationUpdate(incoming()) && (
+          // Tier 1: Admin can update status and adminReply
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminReply', 'updatedAt'])) ||
+          // Tier 2a: Client can cancel own non-terminal reservation
+          (existing().userId == request.auth.uid &&
+           existing().status in ['En attente', 'Devis envoyé'] &&
+           incoming().status == 'Annulée' &&
+           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
+          // Tier 2b: Client can refine guestCount, eventDate, notes, estimatedTotal while pending
+          (existing().userId == request.auth.uid &&
+           existing().status == 'En attente' &&
+           incoming().status == 'En attente' &&
+           incoming().diff(existing()).affectedKeys().hasOnly(['guestCount', 'eventDate', 'notes', 'estimatedTotal', 'updatedAt']))
+        );
+
+      allow delete: if isAdmin() && isValidId(reservationId);
+    }
+
+    match /admins/{adminUid} {
+      allow get: if isVerifiedUser() && isValidId(adminUid) && (
+        request.auth.uid == adminUid || isAdmin()
+      );
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+  }
+}
